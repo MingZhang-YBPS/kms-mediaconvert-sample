@@ -1,0 +1,202 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Sample infrastructure for AWS Elemental MediaConvert server-side encryption
+  (S3EncryptionSettings). Creates a customer managed KMS key, an SSE-KMS
+  encrypted input bucket, an output bucket and a least-privilege MediaConvert
+  service role.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: mc-sse-sample
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{1,40}$"
+    Description: Prefix used for resource names (lowercase, digits, hyphens).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Customer managed KMS key, used for:
+  #   - default encryption of the input bucket (MediaConvert needs kms:Decrypt)
+  #   - "kms-cmk" job mode: S3EncryptionSettings.KmsKeyArn of the outputs
+  #     (MediaConvert needs kms:GenerateDataKey / kms:Encrypt)
+  # The key policy delegates access control to IAM in this account; the
+  # MediaConvert role gets its KMS permissions from its IAM policy below.
+  # ---------------------------------------------------------------------------
+  MediaKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${ProjectName} key for MediaConvert input/output SSE-KMS"
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableIamPoliciesInThisAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+
+  MediaKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ProjectName}"
+      TargetKeyId: !Ref MediaKey
+
+  # ---------------------------------------------------------------------------
+  # Input bucket: protected "as you would for any object in S3", i.e. bucket
+  # default encryption with SSE-KMS (customer managed key).
+  # ---------------------------------------------------------------------------
+  InputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-input-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt MediaKey.Arn
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  # ---------------------------------------------------------------------------
+  # Output bucket: left on the S3 default (SSE-S3). The encryption you see on
+  # the outputs is therefore driven by the MediaConvert job's
+  # S3EncryptionSettings, which is what this sample demonstrates.
+  # ---------------------------------------------------------------------------
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-output-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  InputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref InputBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt InputBucket.Arn
+              - !Sub "${InputBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  OutputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OutputBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt OutputBucket.Arn
+              - !Sub "${OutputBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---------------------------------------------------------------------------
+  # MediaConvert service role
+  # ---------------------------------------------------------------------------
+  MediaConvertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-mediaconvert-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: mediaconvert.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: s3-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadInputs
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt InputBucket.Arn
+                  - !Sub "${InputBucket.Arn}/*"
+              - Sid: WriteOutputs
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt OutputBucket.Arn
+                  - !Sub "${OutputBucket.Arn}/*"
+        - PolicyName: kms-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # kms:Encrypt + kms:GenerateDataKey: required to write outputs
+              #   encrypted with this key (per the MediaConvert guide).
+              # kms:Decrypt: required to read the SSE-KMS input bucket, to
+              #   complete multipart uploads of large SSE-KMS outputs, and to
+              #   reuse the outputs as inputs of another job.
+              # Scoped to calls that S3 makes on MediaConvert's behalf.
+              - Sid: UseMediaKeyViaS3
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt MediaKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com"
+              # No statement is needed for the AWS managed key aws/s3
+              # ("kms-aws-managed" mode): its key policy already allows any
+              # principal in this account to use it through S3.
+
+Outputs:
+  InputBucketName:
+    Value: !Ref InputBucket
+  OutputBucketName:
+    Value: !Ref OutputBucket
+  KmsKeyArn:
+    Value: !GetAtt MediaKey.Arn
+  KmsKeyAlias:
+    Value: !Ref MediaKeyAlias
+  MediaConvertRoleArn:
+    Value: !GetAtt MediaConvertRole.Arn
